@@ -1,36 +1,116 @@
-name: CI/CD Pipeline
+name: AI CI/CD
 
 on:
   push:
     branches: [dev, master, prod]
   pull_request:
     branches: [dev, master, prod]
+  workflow_dispatch:
+
+concurrency:
+  group: ai-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  PYTHON_VERSION: "3.12"
 
 jobs:
-  ci-check:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.env.outputs.environment }}
+      deploy: ${{ steps.env.outputs.deploy }}
+    steps:
+      - id: env
+        run: |
+          case "$GITHUB_REF_NAME" in
+            dev)  ENV=dev ;;
+            prod) ENV=prod ;;
+            *)    ENV=none ;;
+          esac
+          DEPLOY=false
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$ENV" != "none" ]]; then DEPLOY=true; fi
+          echo "environment=$ENV" >> "$GITHUB_OUTPUT"
+          echo "deploy=$DEPLOY"   >> "$GITHUB_OUTPUT"
+
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify Build
-        run: echo "CI check passed on branch: ${{ github.ref_name }}"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          if [ -f requirements-dev.txt ]; then pip install -r requirements-dev.txt; fi
+          pip install ruff pytest
+      - name: Lint (syntax errors and undefined names only)
+        run: ruff check . --select E9,F63,F7,F82
+      - name: Tests
+        run: |
+          set +e
+          pytest -q
+          code=$?
+          if [ $code -eq 5 ]; then echo "::warning::No tests found"; exit 0; fi
+          exit $code
 
-  deploy-dev:
-    needs: ci-check
-    if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
+  publish:
+    needs: [setup, test]
+    if: needs.setup.outputs.deploy == 'true'
     runs-on: ubuntu-latest
+    environment: ${{ needs.setup.outputs.environment }}
+    env:
+      ENVIRONMENT: ${{ needs.setup.outputs.environment }}
+      ECR_REPOSITORY: ${{ vars.AI_ECR_REPOSITORY }}
+      MODEL_BUCKET: ${{ vars.MODEL_S3_BUCKET }}
+      MODEL_DIR: ${{ vars.MODEL_DIR || 'models' }}
+      IMAGE_TAG: ${{ needs.setup.outputs.environment }}-${{ github.sha }}-${{ github.run_attempt }}
     steps:
-      - run: echo "Deploying Dev environment..."
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
 
-  deploy-master:
-    needs: ci-check
-    if: github.ref == 'refs/heads/master' && github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "Deploying Master/Staging environment..."
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
 
-  deploy-prod:
-    needs: ci-check
-    if: github.ref == 'refs/heads/prod' && github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "Deploying prod environment..."
+      - id: ecr
+        if: hashFiles('Dockerfile') != ''
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - if: hashFiles('Dockerfile') != ''
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        if: hashFiles('Dockerfile') != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          provenance: false
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=ai
+          cache-to: type=gha,mode=max,scope=ai
+
+      - name: Image summary
+        if: hashFiles('Dockerfile') != ''
+        run: |
+          echo "Image: ${{ steps.ecr.outputs.registry }}/$ECR_REPOSITORY:$IMAGE_TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish model artifacts to S3
+        if: env.MODEL_BUCKET != ''
+        run: |
+          if [ ! -d "$MODEL_DIR" ]; then echo "::notice::No '$MODEL_DIR' folder — skipping model upload"; exit 0; fi
+          aws s3 sync "$MODEL_DIR" "s3://$MODEL_BUCKET/$ENVIRONMENT/$GITHUB_SHA/"
+          aws s3 sync "$MODEL_DIR" "s3://$MODEL_BUCKET/$ENVIRONMENT/latest/" --delete
+          echo "Models: s3://$MODEL_BUCKET/$ENVIRONMENT/$GITHUB_SHA/" >> "$GITHUB_STEP_SUMMARY"
